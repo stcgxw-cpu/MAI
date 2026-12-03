@@ -1,3 +1,4 @@
+from contextlib import ExitStack
 import json
 from pathlib import Path
 import subprocess
@@ -78,7 +79,7 @@ except ValueError:
 
 
 class WhatIfTest(unittest.TestCase):
-    def test_tasu_saabub_teises_vastuses(self):
+    def setUp(self):
         class Klient:
             def __init__(self, wrapper):
                 pass
@@ -94,7 +95,8 @@ class WhatIfTest(unittest.TestCase):
                 pass
 
             def placeOrder(self, order_id, contract, order):
-                assert order.whatIf
+                if not order.whatIf:
+                    raise AssertionError('Testi ajal prooviti saata ostukorraldust.')
                 esimene = SimpleNamespace(status="PreSubmitted", warningText="",
                                           commissionAndFees=0.0, commissionAndFeesCurrency="")
                 self.openOrder(order_id, contract, order, esimene)
@@ -115,11 +117,40 @@ class WhatIfTest(unittest.TestCase):
             "ibapi.order": SimpleNamespace(Order=SimpleNamespace),
             "ibapi.wrapper": SimpleNamespace(EWrapper=type("Wrapper", (), {})),
         }
-        with patch.dict(sys.modules, moodulid), patch("builtins.print") as valjund:
-            mai.ibkr_konto(whatif=(mai.D(1), mai.D("11.41")), tahis="F",
-                           live=True, ostueelarve=mai.D(14), dry_run=True)
-        valjund.assert_any_call("Maksimaalne hinnang: 0.12 USD")
-        valjund.assert_any_call("Kuivkäivitus. Korraldus jäi saatmata.")
+        kaust = tempfile.TemporaryDirectory()
+        self.addCleanup(kaust.cleanup)
+        self.kodukaust = Path(kaust.name)
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.dict(sys.modules, moodulid))
+        stack.enter_context(patch.object(Path, "home", return_value=self.kodukaust))
+        self.valjund = stack.enter_context(patch("builtins.print"))
+        self.sisend = stack.enter_context(patch("builtins.input", return_value="EI"))
+        stack.enter_context(patch.object(sys.stdin, "isatty", return_value=True))
+
+    def proovi(self, eelarve, *, dry_run=False):
+        mai.ibkr_konto(whatif=(mai.D(1), mai.D("11.41")), tahis="F",
+                       live=True, ostueelarve=mai.D(eelarve), dry_run=dry_run)
+
+    def test_tasu_saabub_teises_vastuses(self):
+        self.proovi(14, dry_run=True)
+        self.valjund.assert_any_call("Maksimaalne hinnang: 0.12 USD")
+        self.valjund.assert_any_call("Kuivkäivitus. Korraldus jäi saatmata.")
+        self.sisend.assert_not_called()
+
+    def test_tasu_viib_kogukulu_ule_eelarve(self):
+        with self.assertRaisesRegex(ValueError, r"11[.]53 USD ületab eelarvet 11[.]50 USD"):
+            self.proovi("11.50")
+        self.sisend.assert_not_called()
+        self.assertFalse(list(self.kodukaust.rglob("ootel.json")))
+
+    def test_vale_kinnitus_peatab_ostu(self):
+        self.proovi(14)
+        self.sisend.assert_called_once()
+        self.valjund.assert_any_call(
+            "Korraldust ei saadetud. Kinnitust ei antud või eelvaade aegus."
+        )
+        self.assertFalse(list(self.kodukaust.rglob("ootel.json")))
 
 
 if __name__ == "__main__":

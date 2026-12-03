@@ -252,5 +252,23 @@ class WhatIfTest(unittest.TestCase):
         self.sisend.assert_not_called()
 
 
+    def test_sama_viitega_korralduse_andmete_vastuolu(self):
+        ootel = self.katkesta_saatmisel(taitus=True)
+        sisu = ootel.read_bytes()
+        contract, order = self.lopetatud[0]
+        for objekt, tunnus, vaartus in (
+            (order, "account", "U654321"),
+            (contract, "symbol", "NOW"),
+            (order, "totalQuantity", 2),
+            (order, "lmtPrice", 11.42),
+        ):
+            with self.subTest(tunnus=tunnus), patch.object(objekt, tunnus, vaartus):
+                with self.assertRaisesRegex(ValueError, "ei vasta salvestatud kirjele"):
+                    self.proovi(14)
+                self.assertEqual(ootel.read_bytes(), sisu)
+                self.sisend.assert_not_called()
+                self.saadetud.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

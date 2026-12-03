@@ -236,5 +236,21 @@ class WhatIfTest(unittest.TestCase):
         self.saadetud.assert_not_called()
 
 
+    def test_ootel_kask_ilma_kirjeta(self):
+        mai.ibkr_konto(live=True, kontrolli_ootel=True)
+        self.valjund.assert_any_call("MAI ootel korralduse kirje puudub.")
+        self.saadetud.assert_not_called()
+        self.sisend.assert_not_called()
+
+    def test_ootel_kask_arhiveerib_taitunud_korralduse(self):
+        ootel = self.katkesta_saatmisel(taitus=True)
+        viide = json.loads(ootel.read_bytes())["viide"]
+        mai.ibkr_konto(live=True, kontrolli_ootel=True)
+        self.assertFalse(ootel.exists())
+        self.assertTrue(ootel.with_name(f"{viide}.json").exists())
+        self.saadetud.assert_not_called()
+        self.sisend.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

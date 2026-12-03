@@ -82,6 +82,8 @@ class WhatIfTest(unittest.TestCase):
     def setUp(self):
         saadetud = Mock(side_effect=AssertionError("Ootamatu ostukorraldus."))
         self.saadetud = saadetud
+        lopetatud = []
+        self.lopetatud = lopetatud
 
         class Klient:
             def __init__(self, wrapper):
@@ -102,6 +104,14 @@ class WhatIfTest(unittest.TestCase):
 
             def disconnect(self):
                 pass
+
+            def reqAllOpenOrders(self):
+                self.openOrderEnd()
+
+            def reqCompletedOrders(self, api_only):
+                for contract, order in lopetatud:
+                    self.completedOrder(contract, order, SimpleNamespace(status="Filled"))
+                self.completedOrdersEnd()
 
             def placeOrder(self, order_id, contract, order):
                 if not order.whatIf:
@@ -187,6 +197,43 @@ class WhatIfTest(unittest.TestCase):
         self.sisend.assert_called_once()
         self.saadetud.assert_called_once()
         self.valjund.assert_any_call("TWS olek: Submitted | täidetud 0 | täitmata 1")
+
+
+    def katkesta_saatmisel(self, *, taitus):
+        def katkesta(order_id, contract, order):
+            if taitus:
+                self.lopetatud.append((contract, order))
+            raise OSError("Maketi ühendus katkes.")
+
+        self.saadetud.side_effect = katkesta
+        self.sisend.return_value = "OSTA LIVE F 1 11.41"
+        with self.assertRaisesRegex(ValueError, "Saatmise tulemus on teadmata"):
+            self.proovi(14)
+        ootel, = self.kodukaust.rglob("ootel.json")
+        self.saadetud.assert_called_once()
+        self.sisend.reset_mock()
+        self.saadetud.reset_mock(side_effect=True)
+        self.saadetud.side_effect = AssertionError("Taastamisel prooviti uuesti saata.")
+        return ootel
+
+    def test_taitunud_korraldus_taastatakse_parast_uhenduse_katkemist(self):
+        ootel = self.katkesta_saatmisel(taitus=True)
+        sisu = ootel.read_bytes()
+        viide = json.loads(sisu)["viide"]
+        self.proovi(14)
+        self.assertFalse(ootel.exists())
+        self.assertEqual(ootel.with_name(f"{viide}.json").read_bytes(), sisu)
+        self.sisend.assert_not_called()
+        self.saadetud.assert_not_called()
+
+    def test_tundmatu_korraldus_jaab_parast_uhenduse_katkemist_ootel(self):
+        ootel = self.katkesta_saatmisel(taitus=False)
+        sisu = ootel.read_bytes()
+        with self.assertRaisesRegex(ValueError, "olek teadmata"):
+            self.proovi(14)
+        self.assertEqual(ootel.read_bytes(), sisu)
+        self.sisend.assert_not_called()
+        self.saadetud.assert_not_called()
 
 
 if __name__ == "__main__":

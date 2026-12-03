@@ -13,15 +13,6 @@ IBKR API eelvaade päriskontol: python3 MAI_katse.py --ibkr-whatif 0.5 153.50 --
 IBKR tasuline hinnapäring: python3 MAI_katse.py --ibkr-whatif 1 SNAPSHOT --ibkr-ticker NOW --ibkr-live
 IBKR kinnitatav ost: python3 MAI_katse.py --ibkr-whatif 1 94.61 --ibkr-ticker NOW --ibkr-live --ibkr-osta 100
 Maailma ETF-i otsing IBKR-is: python3 MAI_katse.py --ibkr-etf
-Trading 212 DEMO: python3 MAI_katse.py --demo konto
-Demokonto fondid: python3 MAI_katse.py --demo fondid
-Eelvaade: python3 MAI_katse.py --demo ost --ticker TICKER --limit HIND
-Esimese 425 € ostu eelvaateks lisa --makse algus, muidu kasutatakse 42,50 €.
-Practice-võtmega ilma salajase võtmeta: python3 MAI_katse.py --demo konto --demo-key-only
-Basic-režiim küsib puuduvad võtmed peidetult. Soovi korral saab kasutada
-keskkonnamuutujaid T212_DEMO_KEY ja T212_DEMO_SECRET.
-Juhend: https://docs.trading212.com/
-
 Andmed: iSharesi päevased USD NAV-id (tooted 251882, 253743, 264659).
 https://www.ishares.com/uk/individual/en/products/251882/
 https://www.ishares.com/uk/individual/en/products/253743/
@@ -34,19 +25,15 @@ ostutasu. Hinnavahet, maksusid ega AI/API kulusid tulemusest ei lahutata.
 """
 
 import argparse
-from base64 import b64encode
 from dataclasses import dataclass, field
-from decimal import Decimal as D, InvalidOperation, ROUND_CEILING, ROUND_DOWN
-from functools import partial
-from getpass import getpass
+from decimal import Decimal as D, InvalidOperation, ROUND_CEILING
 from itertools import combinations
 import json
 import os
 from pathlib import Path
 import re
 import sys
-from urllib.error import HTTPError
-from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+from urllib.request import Request, urlopen
 
 NIMED = ("Maailm", "USA", "Arenevad")
 ALG = D("1000")
@@ -479,106 +466,7 @@ def aktsiakatse(months, model):
             print("  Aktsiaostude arv: " + ", ".join(f"{n} {count}" for n, count in stock_buys.items()))
 
 
-DEMO_URL = "https://demo.trading212.com/api/v0/equity"
 WORLD_ISIN = "IE00B4L5Y983"
-
-
-def demo_request(path, order=None, *, key_only=False):
-    key = os.getenv("T212_DEMO_KEY", "").strip()
-    if not key:
-        raise ValueError("Trading 212 demovõti puudub.")
-    authorization = key
-    if not key_only:
-        secret = os.getenv("T212_DEMO_SECRET", "").strip()
-        if not secret:
-            raise ValueError("Basic-režiimis on vaja ka T212_DEMO_SECRET väärtust.")
-        token = b64encode(f"{key}:{secret}".encode()).decode()
-        authorization = f"Basic {token}"
-    body = None
-    if order is not None:
-        body = json.dumps(order, separators=(",", ":")).encode()
-    req = Request(DEMO_URL + path, data=body, headers={
-        "Authorization": authorization, "Content-Type": "application/json",
-        "Accept": "application/json",
-    })
-    try:
-        # Redirects must never forward credentials to another host.
-        with build_opener(NoRedirect()).open(req, timeout=20) as response:
-            return json.load(response, parse_float=D)
-    except HTTPError as exc:
-        method = req.get_method()
-        message = f"Trading 212 demo tagastas HTTP {exc.code} ({method} {req.full_url})."
-        ray = (exc.headers.get("CF-Ray") or "").strip() if exc.headers else ""
-        if re.fullmatch(r"[0-9a-fA-F]{16,32}(?:-[A-Z]{3})?", ray):
-            message += f" CF-Ray: {ray}."
-        if order is not None:
-            message += " Kontrolli enne kordamist äpist korralduse seisu."
-        raise ValueError(message) from None
-    except (OSError, ValueError):
-        message = "Trading 212 demo vastust ei õnnestunud lugeda."
-        if order is not None:
-            message += " Korraldus võis kohale jõuda. Kontrolli äppi enne kordamist."
-        raise ValueError(message) from None
-
-
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-def demo(args):
-    request = partial(demo_request, key_only=args.demo_key_only)
-    account = request("/account/summary")
-    currency = account["currency"]
-    cash = D(str(account["cash"]["availableToTrade"]))
-    print(f"Trading 212 DEMO | vaba raha {cash:.2f} {currency}")
-    if args.demo == "konto":
-        positions = request("/positions")
-        if not positions:
-            print("Avatud positsioone pole.")
-        for position in positions:
-            print(f"  {position['instrument']['ticker']}: {position['quantity']} osakut")
-        return
-    if currency != "EUR":
-        raise ValueError("Eelvaate jaoks peab demokonto valuuta olema EUR.")
-    instruments = request("/metadata/instruments")
-    matches = [i for i in instruments if i["isin"] == WORLD_ISIN
-               and i["currencyCode"] == "EUR" and i["type"] == "ETF"]
-    if args.ticker:
-        matches = [i for i in matches if i["ticker"] == args.ticker]
-    if not matches:
-        raise ValueError("Demokonto valikust ei leitud sobivat maailma ETF-i.")
-    if args.demo == "fondid":
-        for i in matches:
-            print(f"  {i['ticker']} | {i['name']} | {i['isin']}")
-        return
-    if len(matches) != 1:
-        raise ValueError("Vali käsu --demo fondid väljundist täpne --ticker.")
-    price = args.limit
-    if price is None or not price.is_finite() or price <= 0:
-        raise ValueError("Sisesta positiivne osaku limiithind eurodes valikuga --limit.")
-    budget = D("425") if args.makse == "algus" else D("42.50")
-    if cash < budget:
-        raise ValueError("Demokontol ei ole selleks ostuks piisavalt vaba raha.")
-    quantity = (budget / price).quantize(D("0.0001"), rounding=ROUND_DOWN)
-    if quantity <= 0:
-        raise ValueError("Ostusumma on valitud limiithinna jaoks liiga väike.")
-    ticker = matches[0]["ticker"]
-    print(f"DEMO eelvaade | OSTA {ticker} | {quantity} osakut | "
-          f"limiit {price:f} €/osak | tehingu väärtus kuni {quantity * price:.2f} €")
-    if args.dry_run or not args.saada_demo:
-        return
-    if any(row["ticker"] == ticker for row in request("/orders")):
-        raise ValueError("Sellel fondil on juba ootel korraldus. Kontrolli seda äpis.")
-    if input("Demokorralduse saatmiseks kirjuta DEMO OSTA: ").strip() != "DEMO OSTA":
-        print("Demokorraldus jäi saatmata.")
-        return
-    # JSON encoder uses numbers. The preview quantity is rounded down.
-    result = request("/orders/limit", {
-        "ticker": ticker, "quantity": float(quantity),
-        "limitPrice": float(price), "timeValidity": "DAY",
-    })
-    print(f"Demokorralduse ID: {result.get('id')} | seis: {result.get('status')}")
 
 
 def ibkr_konto_lukk(kaust):
@@ -1074,7 +962,6 @@ if __name__ == "__main__":
     parser.add_argument("--months", type=int)
     parser.add_argument("--stocks", action="store_true", help="Võrdle 85/10/5 jaotust üksikaktsiatega")
     broker = parser.add_mutually_exclusive_group()
-    broker.add_argument("--demo", choices=("konto", "fondid", "ost"))
     broker.add_argument("--ibkr-etf", action="store_true", help="Otsi maailma ETF-i EUR-noteeringuid ISIN-i järgi")
     broker.add_argument("--ibkr-ootel", action="store_true",
                         help="Kontrolli MAI ootel korralduse olekut TWS-is")
@@ -1093,16 +980,11 @@ if __name__ == "__main__":
     parser.add_argument("--hinnad-usd", nargs=4, type=kasurea_arv, metavar="HIND", help="Hinnad järjekorras NVDA MSFT VRT NOW")
     parser.add_argument("--tasud-usd", nargs=4, type=kasurea_arv, metavar="TASU", help="Tasud samas järjekorras")
     parser.add_argument("--valuutakulu", type=kasurea_arv, help="Valuutavahetuseks arvestatav summa eurodes")
-    parser.add_argument("--ticker", help="Trading 212 demokonto instrumendi tunnus")
-    parser.add_argument("--limit", type=kasurea_arv, help="Ostu limiithind eurodes osaku kohta")
-    parser.add_argument("--makse", choices=("algus", "kuu"), default="kuu")
-    parser.add_argument("--saada-demo", action="store_true", help="Küsi kinnitust demokorralduse saatmiseks")
-    parser.add_argument("--demo-key-only", action="store_true", help="Saada Practice API-võti otse Authorization päises")
     parser.add_argument("--dry-run", action="store_true",
                         help="Kuva ostu eelvaade korraldust saatmata")
     args = parser.parse_args()
-    if args.dry_run and args.ibkr_osta is None and args.demo != "ost":
-        parser.error("--dry-run vajab valikut --ibkr-osta või --demo ost.")
+    if args.dry_run and args.ibkr_osta is None:
+        parser.error("--dry-run vajab valikut --ibkr-osta.")
     if args.ibkr_fx_puhver is not None and (args.ibkr_osta is None or args.ibkr_fx_puhver < 0):
         parser.error("--ibkr-fx-puhver vajab ostueelarvet ja mittenegatiivset summat.")
     if args.ibkr_osta is not None and (args.ibkr_whatif is None or args.ibkr_ticker is None):
@@ -1141,10 +1023,6 @@ if __name__ == "__main__":
     plaani_sisendid = (args.eelarve, args.eur_usd, args.hinnad_usd, args.tasud_usd, args.valuutakulu)
     if not args.ibkr_ostuplaan and any(v is not None for v in plaani_sisendid):
         parser.error("Ostuplaani sisendid vajavad valikut --ibkr-ostuplaan.")
-    if args.demo_key_only and not args.demo:
-        parser.error("--demo-key-only vajab valikut --demo.")
-    if args.saada_demo and args.demo != "ost":
-        parser.error("--saada-demo vajab valikut --demo ost.")
     if args.ibkr_ostuplaan:
         eelarve = args.eelarve if args.eelarve is not None else D("500")
         kurss = args.eur_usd if args.eur_usd is not None else AI_NAIDISKURSS
@@ -1166,16 +1044,6 @@ if __name__ == "__main__":
                        kontrolli_ootel=args.ibkr_ootel)
         except (ValueError, OSError) as exc:
             parser.exit(1, f"IBKR viga: {exc}\n")
-        raise SystemExit(0)
-    if args.demo:
-        try:
-            if not os.getenv("T212_DEMO_KEY", "").strip():
-                os.environ["T212_DEMO_KEY"] = getpass("Practice API Key: ").strip()
-            if not args.demo_key_only and not os.getenv("T212_DEMO_SECRET", "").strip():
-                os.environ["T212_DEMO_SECRET"] = getpass("Practice API Secret Key: ").strip()
-            demo(args)
-        except (ValueError, KeyError, TypeError, EOFError) as exc:
-            parser.exit(1, f"Demo viga: {exc}\n")
         raise SystemExit(0)
     max_months = 80 if args.stocks else 81
     if args.months is None:

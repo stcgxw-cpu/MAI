@@ -652,7 +652,7 @@ def ibkr_tasuhinnang(state):
 
 def ibkr_konto(*, otsi_etf=False, whatif=None, live=False, tahis="NVDA",
                 naita_positsioone=False, ostueelarve=None, hinnapilt=False, fx_puhver=D(0),
-                dry_run=False):
+                dry_run=False, kontrolli_ootel=False):
     """Loe TWS-ist andmeid või küsi aktsia ostukorralduse eelvaadet."""
     from threading import Event, Thread
     from time import monotonic
@@ -827,6 +827,25 @@ def ibkr_konto(*, otsi_etf=False, whatif=None, live=False, tahis="NVDA",
         Thread(target=app.run, daemon=True).start()
         if not app.ready.wait(10):
             raise ValueError(f"TWS API ei vastanud. Kontrolli TWS-i režiimi ja porti {port}.")
+        if kontrolli_ootel or ostueelarve is not None:
+            if not app.accounts_ready.wait(10) or len(app.accounts) != 1:
+                raise ValueError("Toiming vajab TWS-is üht tuvastatud kontot.")
+            konto = app.accounts[0]
+            if live == konto.startswith("DU"):
+                raise ValueError("TWS-i konto ei vasta valitud LIVE/PAPER režiimile.")
+            if kontrolli_ootel or not dry_run:
+                from hashlib import sha256
+                konto_voti = sha256(konto.encode()).hexdigest()[:20]
+                logikaust = Path.home() / ".mai" / konto_voti
+                lukk = ibkr_konto_lukk(logikaust)
+                ootel = logikaust / "ootel.json"
+                if ootel.exists():
+                    app.eelmine_konto = konto
+                    ibkr_taasta_korraldus(app, ootel)
+                    return
+            if kontrolli_ootel:
+                print("MAI ootel korralduse kirje puudub.")
+                return
         if whatif is not None:
             kogus, limiit = whatif
             instrument = Contract()
@@ -860,21 +879,7 @@ def ibkr_konto(*, otsi_etf=False, whatif=None, live=False, tahis="NVDA",
             order.lmtPrice = float(limiit)
             order.whatIf = True
             if ostueelarve is not None:
-                if not app.accounts_ready.wait(10) or len(app.accounts) != 1:
-                    raise ValueError("Ostukatse vajab TWS-is üht tuvastatud kontot.")
-                order.account = app.accounts[0]
-                if live == order.account.startswith("DU"):
-                    raise ValueError("TWS-i konto ei vasta valitud LIVE/PAPER režiimile.")
-                if not dry_run:
-                    from hashlib import sha256
-                    konto_voti = sha256(order.account.encode()).hexdigest()[:20]
-                    logikaust = Path.home() / ".mai" / konto_voti
-                    lukk = ibkr_konto_lukk(logikaust)
-                    ootel = logikaust / "ootel.json"
-                    if ootel.exists():
-                        app.eelmine_konto = order.account
-                        ibkr_taasta_korraldus(app, ootel)
-                        return
+                order.account = konto
             eelvaate_algus = app.ask_at if app.ask_at is not None else monotonic()
             print(f"TWS API WhatIf | port {port} | {tahis} BUY {kogus} @ {limiit} USD")
             app.placeOrder(app.order_id, instrument, order)
@@ -1071,6 +1076,8 @@ if __name__ == "__main__":
     broker = parser.add_mutually_exclusive_group()
     broker.add_argument("--demo", choices=("konto", "fondid", "ost"))
     broker.add_argument("--ibkr-etf", action="store_true", help="Otsi maailma ETF-i EUR-noteeringuid ISIN-i järgi")
+    broker.add_argument("--ibkr-ootel", action="store_true",
+                        help="Kontrolli MAI ootel korralduse olekut TWS-is")
     broker.add_argument("--ibkr-konto", action="store_true", help="Loe konto seisu kohalikust TWS-ist pordil 7497")
     broker.add_argument("--ibkr-ostuplaan", action="store_true", help="Arvuta AI täisaktsiate algostu eelvaade sisendhindadega")
     broker.add_argument("--ibkr-whatif", nargs=2, metavar=("KOGUS", "LIMIIT_USD_ASK_VÕI_SNAPSHOT"),
@@ -1102,8 +1109,8 @@ if __name__ == "__main__":
         parser.error("--ibkr-osta vajab valikuid --ibkr-whatif ja --ibkr-ticker.")
     if args.ibkr_ticker is not None and args.ibkr_whatif is None:
         parser.error("--ibkr-ticker vajab valikut --ibkr-whatif.")
-    if args.ibkr_live and args.ibkr_whatif is None and not args.ibkr_konto:
-        parser.error("--ibkr-live vajab valikut --ibkr-whatif või --ibkr-konto.")
+    if args.ibkr_live and not (args.ibkr_whatif or args.ibkr_konto or args.ibkr_ootel):
+        parser.error("--ibkr-live vajab valikut --ibkr-konto, --ibkr-ootel või --ibkr-whatif.")
     if args.ibkr_whatif is not None:
         tahis = (args.ibkr_ticker if args.ibkr_ticker is not None else "NVDA").strip().upper()
         if not re.fullmatch(r"[A-Z][A-Z0-9. -]{0,11}", tahis):
@@ -1152,10 +1159,11 @@ if __name__ == "__main__":
             print("Puuduvad hinnad, tasud või kurss täidetakse varasema demokatse näidisväärtustega.")
         ibkr_ostuplaan(eelarve, kurss, hinnad, tasud, valuutakulu)
         raise SystemExit(0)
-    if args.ibkr_konto or args.ibkr_etf:
+    if args.ibkr_konto or args.ibkr_etf or args.ibkr_ootel:
         try:
             ibkr_konto(otsi_etf=args.ibkr_etf, live=args.ibkr_live,
-                       naita_positsioone=args.ibkr_live and args.ibkr_konto)
+                       naita_positsioone=args.ibkr_live and args.ibkr_konto,
+                       kontrolli_ootel=args.ibkr_ootel)
         except (ValueError, OSError) as exc:
             parser.exit(1, f"IBKR viga: {exc}\n")
         raise SystemExit(0)

@@ -80,6 +80,9 @@ except ValueError:
 
 class WhatIfTest(unittest.TestCase):
     def setUp(self):
+        saadetud = Mock(side_effect=AssertionError("Ootamatu ostukorraldus."))
+        self.saadetud = saadetud
+
         class Klient:
             def __init__(self, wrapper):
                 pass
@@ -87,6 +90,12 @@ class WhatIfTest(unittest.TestCase):
             def connect(self, *args, **kwargs):
                 self.nextValidId(1)
                 self.managedAccounts("U123456")
+
+            def isConnected(self):
+                return True
+
+            def reqIds(self, _):
+                self.nextValidId(2)
 
             def run(self):
                 pass
@@ -96,7 +105,9 @@ class WhatIfTest(unittest.TestCase):
 
             def placeOrder(self, order_id, contract, order):
                 if not order.whatIf:
-                    raise AssertionError('Testi ajal prooviti saata ostukorraldust.')
+                    saadetud(order_id, contract, order)
+                    self.orderStatus(order_id, "Submitted", 0, 1, 0, 0, 0, 0, 17, "", 0)
+                    return
                 esimene = SimpleNamespace(status="PreSubmitted", warningText="",
                                           commissionAndFees=0.0, commissionAndFeesCurrency="")
                 self.openOrder(order_id, contract, order, esimene)
@@ -151,6 +162,31 @@ class WhatIfTest(unittest.TestCase):
             "Korraldust ei saadetud. Kinnitust ei antud või eelvaade aegus."
         )
         self.assertFalse(list(self.kodukaust.rglob("ootel.json")))
+
+
+    def test_oige_kinnitus_salvestab_kirje_enne_saatmist(self):
+        def kontrolli_kirjet(order_id, contract, order):
+            ootel, = self.kodukaust.rglob("ootel.json")
+            kirje = json.loads(ootel.read_text(encoding="utf-8"))
+            self.assertRegex(order.orderRef, r"^MAI-[0-9a-f]{16}$")
+            self.assertEqual(order_id, 2)
+            self.assertEqual(contract.symbol, "F")
+            self.assertEqual(order.account, "U123456")
+            self.assertEqual(order.action, "BUY")
+            self.assertEqual(order.totalQuantity, 1)
+            self.assertEqual(order.lmtPrice, 11.41)
+            self.assertTrue(order.transmit)
+            self.assertEqual(kirje, {
+                "viide": order.orderRef, "tws_id": order_id, "tahis": "F",
+                "kogus": "1", "limiit_usd": "11.41",
+            })
+
+        self.saadetud.side_effect = kontrolli_kirjet
+        self.sisend.return_value = "OSTA LIVE F 1 11.41"
+        self.proovi(14)
+        self.sisend.assert_called_once()
+        self.saadetud.assert_called_once()
+        self.valjund.assert_any_call("TWS olek: Submitted | täidetud 0 | täitmata 1")
 
 
 if __name__ == "__main__":

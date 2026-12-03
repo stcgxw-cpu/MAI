@@ -566,7 +566,7 @@ def demo(args):
     ticker = matches[0]["ticker"]
     print(f"DEMO eelvaade | OSTA {ticker} | {quantity} osakut | "
           f"limiit {price:f} €/osak | tehingu väärtus kuni {quantity * price:.2f} €")
-    if not args.saada_demo:
+    if args.dry_run or not args.saada_demo:
         return
     if any(row["ticker"] == ticker for row in request("/orders")):
         raise ValueError("Sellel fondil on juba ootel korraldus. Kontrolli seda äpis.")
@@ -581,8 +581,78 @@ def demo(args):
     print(f"Demokorralduse ID: {result.get('id')} | seis: {result.get('status')}")
 
 
+def ibkr_konto_lukk(kaust):
+    """Hoia tagastatud fail avatuna kuni kontoga seotud toimingud lõpevad."""
+    kaust.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(kaust / "korraldused.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    fail = os.fdopen(fd, "r+b", buffering=0)
+    try:
+        # Windows lubab lukustada ka faili lõpust edasi ulatuva vahemiku.
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(fail.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fail.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        fail.close()
+        raise ValueError("Konto korralduste lukku ei saanud. Kontrolli teisi MAI käivitusi.") from exc
+    return fail
+
+
+def ibkr_taasta_korraldus(app, ootel):
+    kirje = json.loads(ootel.read_text(encoding="utf-8"))
+    viide = kirje.get("viide") if isinstance(kirje, dict) else None
+    if not isinstance(viide, str) or not re.fullmatch(r"MAI-[0-9a-f]{16}", viide):
+        raise ValueError("Ootel korralduse viide on vigane. Kontrolli kirjet ja TWS-i.")
+    try:
+        kogus, limiit = D(kirje["kogus"]), D(kirje["limiit_usd"])
+        tahis = kirje["tahis"]
+        if not isinstance(tahis, str) or not tahis or not (
+            kogus.is_finite() and limiit.is_finite() and kogus > 0 and limiit > 0
+        ):
+            raise ValueError
+    except (KeyError, TypeError, InvalidOperation, ValueError) as exc:
+        raise ValueError(f"Ootel korralduse {viide} andmed on vigased.") from exc
+
+    app.eelmine_korraldus = (viide, tahis, kogus, limiit)
+    app.reqAllOpenOrders()
+    if not app.avatud.wait(10):
+        raise ValueError(f"TWS ei lõpetanud avatud korralduste päringut. Viide {viide}.")
+    if not app.leitud_olek and not app.vastuolu:
+        app.reqCompletedOrders(False)
+        if not app.lopetatud.wait(10):
+            raise ValueError(f"TWS ei lõpetanud lõpetatud korralduste päringut. Viide {viide}.")
+    if app.vastuolu:
+        raise ValueError(f"TWS-i korraldus {viide} ei vasta salvestatud kirjele.")
+    if app.leitud_olek not in ("Filled", "Cancelled", "ApiCancelled"):
+        raise ValueError(f"Eelmine korraldus {viide}: "
+                         f"{app.leitud_olek or 'olek teadmata'}. Kontrolli TWS-ist.")
+    ootel.replace(ootel.with_name(f"{viide}.json"))
+    print(f"Eelmine korraldus {viide}: {app.leitud_olek}. "
+          "See käivitus kontrollis eelmist korraldust.")
+
+
+def ibkr_tasuhinnang(state):
+    valuuta = getattr(state, "commissionAndFeesCurrency", None) or getattr(state, "commissionCurrency", "")
+    hinnangud = {}
+    if valuuta:
+        for nimi, valikud in (
+            ("Hinnanguline komisjon ja tasud", ("commissionAndFees", "commission")),
+            ("Minimaalne hinnang", ("minCommissionAndFees", "minCommission")),
+            ("Maksimaalne hinnang", ("maxCommissionAndFees", "maxCommission")),
+        ):
+            for tunnus in valikud:
+                summa = getattr(state, tunnus, None)
+                if isinstance(summa, (float, int)) and 0 <= summa < 1e100:
+                    hinnangud[nimi] = D(str(summa))
+                    break
+    return valuuta, hinnangud
+
+
 def ibkr_konto(*, otsi_etf=False, whatif=None, live=False, tahis="NVDA",
-                naita_positsioone=False, ostueelarve=None, hinnapilt=False, fx_puhver=D(0)):
+                naita_positsioone=False, ostueelarve=None, hinnapilt=False, fx_puhver=D(0),
+                dry_run=False):
     """Loe TWS-ist andmeid või küsi aktsia ostukorralduse eelvaadet."""
     from threading import Event, Thread
     from time import monotonic
@@ -615,7 +685,9 @@ def ibkr_konto(*, otsi_etf=False, whatif=None, live=False, tahis="NVDA",
             self.accounts = []
             self.sent_id = None
             self.sent_status = None
-            self.eelmine_viide = None
+            self.eelmine_korraldus = None
+            self.eelmine_konto = None
+            self.vastuolu = False
             self.leitud_olek = None
             self.lopetatud = Event()
             self.avatud = Event()
@@ -653,19 +725,39 @@ def ibkr_konto(*, otsi_etf=False, whatif=None, live=False, tahis="NVDA",
         def openOrderEnd(self):
             self.avatud.set()
 
+        def kontrolli_eelmist(self, contract, order, orderState):
+            if self.eelmine_korraldus is None or order.orderRef != self.eelmine_korraldus[0]:
+                return
+            try:
+                tegelik = (order.orderRef, contract.symbol, D(str(order.totalQuantity)),
+                           D(str(order.lmtPrice)))
+                vastab = (tegelik == self.eelmine_korraldus
+                          and order.account == self.eelmine_konto
+                          and contract.secType == "STK" and contract.currency == "USD"
+                          and order.action == "BUY" and order.orderType == "LMT"
+                          and order.tif == "DAY")
+            except (AttributeError, InvalidOperation):
+                vastab = False
+            if not vastab or (self.leitud_olek and self.leitud_olek != orderState.status):
+                self.vastuolu = True
+                return
+            self.leitud_olek = orderState.status
+
         def completedOrder(self, contract, order, orderState):
-            if self.eelmine_viide and order.orderRef == self.eelmine_viide:
-                self.leitud_olek = orderState.status
+            self.kontrolli_eelmist(contract, order, orderState)
 
         def completedOrdersEnd(self):
             self.lopetatud.set()
 
         def openOrder(self, orderId, contract, order, orderState):
-            if self.eelmine_viide and order.orderRef == self.eelmine_viide:
-                self.leitud_olek = orderState.status
-            if whatif is not None and self.sent_id is None and orderId == self.order_id:
+            self.kontrolli_eelmist(contract, order, orderState)
+            if (whatif is not None and self.sent_id is None and orderId == self.order_id
+                    and not self.done.is_set()):
                 self.order_state = orderState
-                self.done.set()
+                _, hinnangud = ibkr_tasuhinnang(orderState)
+                if ("Hinnanguline komisjon ja tasud" in hinnangud
+                        or "Maksimaalne hinnang" in hinnangud):
+                    self.done.set()
 
         def orderStatus(self, orderId, status, filled, remaining, avgFillPrice,
                         permId, parentId, lastFillPrice, clientId, whyHeld, mktCapPrice):
@@ -729,6 +821,7 @@ def ibkr_konto(*, otsi_etf=False, whatif=None, live=False, tahis="NVDA",
 
     app = Konto()
     port = 7496 if live else 7497
+    lukk = None
     try:
         app.connect("127.0.0.1", port, clientId=17)
         Thread(target=app.run, daemon=True).start()
@@ -772,50 +865,30 @@ def ibkr_konto(*, otsi_etf=False, whatif=None, live=False, tahis="NVDA",
                 order.account = app.accounts[0]
                 if live == order.account.startswith("DU"):
                     raise ValueError("TWS-i konto ei vasta valitud LIVE/PAPER režiimile.")
-                from hashlib import sha256
-                konto_voti = sha256(order.account.encode()).hexdigest()[:20]
-                logikaust = Path.home() / ".mai" / konto_voti
-                ootel = logikaust / "ootel.json"
-                if ootel.exists():
-                    kirje = json.loads(ootel.read_text(encoding="utf-8"))
-                    app.eelmine_viide = kirje["viide"]
-                    app.reqAllOpenOrders()
-                    if not app.avatud.wait(10):
-                        raise ValueError(f"TWS ei lõpetanud avatud korralduste päringut. Viide {app.eelmine_viide}.")
-                    if app.leitud_olek is None:
-                        app.reqCompletedOrders(False)
-                        if not app.lopetatud.wait(10):
-                            raise ValueError(f"TWS ei lõpetanud lõpetatud korralduste päringut. Viide {app.eelmine_viide}.")
-                    if app.leitud_olek not in ("Filled", "Cancelled", "ApiCancelled"):
-                        raise ValueError(f"Eelmine korraldus {app.eelmine_viide}: "
-                                         f"{app.leitud_olek or 'olek teadmata'}. Kontrolli TWS-ist.")
-                    ootel.replace(logikaust / f"{app.eelmine_viide}.json")
-                    print(f"Eelmine korraldus {app.eelmine_viide}: {app.leitud_olek}. "
-                          "See käivitus kontrollis eelmist korraldust.")
-                    return
+                if not dry_run:
+                    from hashlib import sha256
+                    konto_voti = sha256(order.account.encode()).hexdigest()[:20]
+                    logikaust = Path.home() / ".mai" / konto_voti
+                    lukk = ibkr_konto_lukk(logikaust)
+                    ootel = logikaust / "ootel.json"
+                    if ootel.exists():
+                        app.eelmine_konto = order.account
+                        ibkr_taasta_korraldus(app, ootel)
+                        return
             eelvaate_algus = app.ask_at if app.ask_at is not None else monotonic()
             print(f"TWS API WhatIf | port {port} | {tahis} BUY {kogus} @ {limiit} USD")
             app.placeOrder(app.order_id, instrument, order)
-            if not app.done.wait(20):
-                raise ValueError("TWS ei tagastanud eelvaadet 20 sekundi jooksul.")
+            app.done.wait(20)
             if app.order_error:
                 raise ValueError(app.order_error)
             state = app.order_state
+            if state is None:
+                raise ValueError("TWS ei tagastanud eelvaadet 20 sekundi jooksul.")
             print(f"Eelvaate olek: {state.status or '-'}")
-            valuuta = getattr(state, "commissionAndFeesCurrency", None) or getattr(state, "commissionCurrency", "")
-            tasud = []
-            for nimi, valikud in (
-                ("Hinnanguline komisjon ja tasud", ("commissionAndFees", "commission")),
-                ("Minimaalne hinnang", ("minCommissionAndFees", "minCommission")),
-                ("Maksimaalne hinnang", ("maxCommissionAndFees", "maxCommission")),
-            ):
-                for tunnus in valikud:
-                    summa = getattr(state, tunnus, None)
-                    if valuuta and isinstance(summa, (float, int)) and 0 <= summa < 1e100:
-                        print(f"{nimi}: {summa:.2f} {valuuta}")
-                        if nimi != "Minimaalne hinnang":
-                            tasud.append(D(str(summa)))
-                        break
+            valuuta, hinnangud = ibkr_tasuhinnang(state)
+            for nimi, summa in hinnangud.items():
+                print(f"{nimi}: {summa:.2f} {valuuta}")
+            tasud = [summa for nimi, summa in hinnangud.items() if nimi != "Minimaalne hinnang"]
             if state.warningText:
                 print(f"TWS teade: {state.warningText}")
             if not valuuta:
@@ -831,6 +904,9 @@ def ibkr_konto(*, otsi_etf=False, whatif=None, live=False, tahis="NVDA",
             print(f"Ostuettepanek | {keskkond} | konto …{order.account[-4:]} | "
                   f"{kogus} × {tahis} | limiit {limiit:.2f} USD | "
                   f"kokku hinnanguliselt {kokku:.2f} USD | FX-puhver {fx_puhver:.2f} USD")
+            if dry_run:
+                print("Kuivkäivitus. Korraldus jäi saatmata.")
+                return
             if not sys.stdin.isatty():
                 raise ValueError("Korralduse kinnitamiseks käivita käsk interaktiivses terminalis.")
             kinnitus = f"OSTA {keskkond} {tahis} {int(kogus)} {limiit:.2f}"
@@ -856,7 +932,6 @@ def ibkr_konto(*, otsi_etf=False, whatif=None, live=False, tahis="NVDA",
             order.orderRef = "MAI-" + uuid4().hex[:16]
             if monotonic() - eelvaate_algus > 120:
                 raise ValueError("Eelvaade aegus enne saatmist.")
-            logikaust.mkdir(parents=True, exist_ok=True)
             try:
                 with ootel.open("x", encoding="utf-8") as fail:
                     json.dump({"viide": order.orderRef, "tws_id": app.sent_id,
@@ -915,7 +990,11 @@ def ibkr_konto(*, otsi_etf=False, whatif=None, live=False, tahis="NVDA",
             finally:
                 app.cancelPositions()
     finally:
-        app.disconnect()
+        try:
+            app.disconnect()
+        finally:
+            if lukk is not None:
+                lukk.close()
 
     if not app.rows or any(not tags.keys() <= row.keys() for row in app.rows.values()):
         raise ValueError("TWS ei tagastanud mõlemat küsitud kontonäitajat.")
@@ -1012,7 +1091,11 @@ if __name__ == "__main__":
     parser.add_argument("--makse", choices=("algus", "kuu"), default="kuu")
     parser.add_argument("--saada-demo", action="store_true", help="Küsi kinnitust demokorralduse saatmiseks")
     parser.add_argument("--demo-key-only", action="store_true", help="Saada Practice API-võti otse Authorization päises")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Kuva ostu eelvaade korraldust saatmata")
     args = parser.parse_args()
+    if args.dry_run and args.ibkr_osta is None and args.demo != "ost":
+        parser.error("--dry-run vajab valikut --ibkr-osta või --demo ost.")
     if args.ibkr_fx_puhver is not None and (args.ibkr_osta is None or args.ibkr_fx_puhver < 0):
         parser.error("--ibkr-fx-puhver vajab ostueelarvet ja mittenegatiivset summat.")
     if args.ibkr_osta is not None and (args.ibkr_whatif is None or args.ibkr_ticker is None):
@@ -1044,7 +1127,7 @@ if __name__ == "__main__":
         try:
             ibkr_konto(whatif=(kogus, limiit), live=args.ibkr_live, tahis=tahis,
                        ostueelarve=args.ibkr_osta, hinnapilt=hinnapilt,
-                       fx_puhver=args.ibkr_fx_puhver or D(0))
+                       fx_puhver=args.ibkr_fx_puhver or D(0), dry_run=args.dry_run)
         except (ValueError, OSError) as exc:
             parser.exit(1, f"IBKR eelvaade: {exc}\n")
         raise SystemExit(0)
